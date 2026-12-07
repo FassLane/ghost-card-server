@@ -1,0 +1,46 @@
+{
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  }# Ghost Card server — one-click Render deploy.
+# 1. Put ghost-card-server.js (download it from Banking → Bank bridge → Download server bundle) in a GitHub repo as server.js, and this file as render.yaml at the repo root.
+# 2. Render → New → Web Service → pick the repo. Render reads this file: free plan, no build, starts node server.js.
+# 3. In Render → Environment, paste your keys (only the ones for rails you use):
+#      FOUNDER_TOKEN      (make one up: long random string — the app sends it as your founder password)
+#      STRIPE_SECRET_KEY  (Stripe dashboard → Developers → API keys — starts sk_live_)
+#      STRIPE_WEBHOOK_SECRET (Stripe → Webhooks → your endpoint → signing secret — starts whsec_)
+#      PLAID_CLIENT_ID + PLAID_SECRET + PLAID_ENV (dashboard.plaid.com — sandbox is free)
+#      AUTHNET_LOGIN_ID + AUTHNET_TRANSACTION_KEY (Authorize.net → Account → API Credentials)
+# 4. Open the service URL in a browser — it must say ok:true, service ghost-card-operator-backend.
+# 5. Paste that URL + your FOUNDER_TOKEN in the app Setup → Save. Done: payouts, Plaid transfers, and landing checks all run through it.
+services:
+  - type: web
+    name: ghost-card-server
+    runtime: node
+    plan: free
+    buildCommand: echo "no build — zero-dependency node server"
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: operator
+      - key: FOUNDER_TOKEN
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: PLAID_CLIENT_ID
+        sync: false
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ENV
+        value: sandbox
+      - key: AUTHNET_LOGIN_ID
+        sync: false
+      - key: AUTHNET_TRANSACTION_KEY
+        sync: false
+      - key: AUTHNET_ENV
+        value: sandbox
+
+}
