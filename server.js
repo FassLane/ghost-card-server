@@ -15,8 +15,8 @@ import crypto from "node:crypto";
 const PORT = process.env.PORT || 8080;
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || "";
 const FOUNDER_TOKEN = process.env.FOUNDER_TOKEN || "";
-const PLAID_ID = process.env.PLAID_CLIENT_ID || "";
-const PLAID_SECRET = process.env.PLAID_SECRET || "";
+const PLAID_ID = (process.env.PLAID_CLIENT_ID || "").trim().replace(/^["']|["']$/g, "");
+const PLAID_SECRET = (process.env.PLAID_SECRET || "").trim().replace(/^["']|["']$/g, "");
 const PLAID_ENV = (process.env.PLAID_ENV || "sandbox").toLowerCase();
 const PLAID_HOST = PLAID_ENV === "production" ? "https://production.plaid.com"
   : PLAID_ENV === "development" ? "https://development.plaid.com" : "https://sandbox.plaid.com";
@@ -48,6 +48,7 @@ const db = {
   sovIdem: {}, // idempotencyKey -> authorize record
   sovAuths: [], // world-signal authorization log (last4 only in mirror)
   sovTokens: new Map(), // token -> { panDigits, exp } — one-tap QR codes, single attempt, 120s
+  sovChecks: new Map(), // code -> published private check { num, kind, payee, amountCents, memo, ref, status, presented, presentations, at } — the everywhere-presentment registry
 };
 const needAuthnet = () => !!(AUTHNET_LOGIN && AUTHNET_KEY);
 // Minimal Authorize.net JSON API client (same endpoint as the XML API, JSON
@@ -115,14 +116,23 @@ function readBody(req){
   });
 }
 
-const server = http.createServer(async (req, res) => {
+const clientIp = (req) => { try{
+  const fwd = String((req.headers && (req.headers["x-forwarded-for"] || "")).split(",")[0] || "").trim();
+  if(fwd) return fwd.slice(0, 45);
+}catch{} return ((req.socket && req.socket.remoteAddress) || "127.0.0.1"); };
+// Dual-host entry: Render/Rail/VPS runs this file as a long-lived server
+// (listen below, in-memory ledger); Vercel imports handleApi from api/index.js
+// (VERCEL=1 is set by Vercel automatically) with an optional Upstash KV
+// snapshot so the ledger survives serverless invocations. preBody/preRaw let
+// the Vercel adapter pass its pre-parsed JSON body through.
+export async function handleApi(req, res, preBody, preRaw){
   try{
     if(req.method === "OPTIONS"){ send(res, 200, {}); return; }
     const u = new URL(req.url || "/", "http://x");
     const path = u.pathname;
-    const raw = await readBody(req);
+    const raw = preRaw || await readBody(req);
     let body = {};
-    try{ body = raw.length ? JSON.parse(raw.toString()) : {}; }catch{ body = {}; }
+    try{ body = preBody !== undefined ? preBody : (raw.length ? JSON.parse(raw.toString()) : {}); }catch{ body = {}; }
     // Founder gate: /api/* needs the token except health, login, mirror inbox + the world-signal doors (card-data authenticated).
     if(FOUNDER_TOKEN && path.indexOf("/api/") === 0
       && path !== "/api/health" && path !== "/api/login"
@@ -130,6 +140,8 @@ const server = http.createServer(async (req, res) => {
       && !(path === "/api/network/authorize" && req.method === "POST")
       && !(path === "/api/network/token/redeem" && req.method === "POST")
       && !(path === "/api/network/account" && (req.method === "POST" || req.method === "GET"))
+      && !(path === "/api/checks/present" && req.method === "POST")
+      && !(path === "/verify" && req.method === "GET")
       && req.headers.authorization !== "Bearer " + FOUNDER_TOKEN){
       send(res, 401, { error: "unauthorized founder" }); return;
     }
@@ -388,6 +400,89 @@ const server = http.createServer(async (req, res) => {
         spendableCents: c.balanceCents, balanceCents: c.balanceCents, asOf: new Date().toISOString() }); return;
     }
 
+    // ---- EVERYWHERE checks: publish the checkbook so any phone, anywhere,
+    // can verify + present a check against THIS server. The code is the
+    // bearer instrument (like cash — whoever holds it can present it), but
+    // presentment moves NO money by itself: the founder settles in-app
+    // (redeem onto a card, or pay out through a real-money door with a trace).
+    // No bank will honor these — the verify page says so on its face.
+    if(req.method === "POST" && path === "/api/checks/publish"){
+      const list = Array.isArray((body || {}).checks) ? body.checks : [];
+      let added = 0, kept = 0;
+      for(const c of list.slice(0, 200)){
+        const code = String((c && c.code) || "").trim().toUpperCase();
+        if(!/^CHK-[A-Z0-9]{6}$/.test(code)) continue;
+        if(db.sovChecks.has(code)){ kept++; continue; } // first-seen wins — published records are never overwritten
+        db.sovChecks.set(code, { num: Number(c.num) || 0, kind: String(c.kind || "paper").slice(0, 10),
+          payee: String(c.payee || "").slice(0, 80), amountCents: Math.round(Number(c.amountCents) || 0),
+          memo: String(c.memo || "").slice(0, 120), ref: String(c.ref || "").slice(0, 24),
+          status: "open", presented: 0, presentations: [], at: new Date().toISOString() });
+        added++;
+        if(db.sovChecks.size > 500){ const k = db.sovChecks.keys().next().value; db.sovChecks.delete(k); }
+      }
+      mirror("check.published", added + " added", 0, { kept: kept });
+      send(res, 200, { published: added, alreadyOnFile: kept, registry: db.sovChecks.size }); return;
+    }
+    if(req.method === "POST" && path === "/api/checks/present"){
+      const code = String(((body || {}).code) || "").trim().toUpperCase();
+      const c = db.sovChecks.get(code);
+      if(!c){ send(res, 404, { presentable: false, error: "no check with that code on this server — it was never published here" }); return; }
+      c.presented = (c.presented || 0) + 1;
+      c.presentations.unshift({ at: new Date().toISOString(), note: String((body || {}).note || "").slice(0, 120) });
+      if(c.presentations.length > 20) c.presentations.length = 20;
+      mirror("check.presented", code, c.amountCents, { n: c.presented, status: c.status });
+      send(res, 200, { presentable: c.status === "open", code: code, num: c.num, kind: c.kind,
+        payee: c.payee, amountCents: c.amountCents, memo: c.memo, ref: c.ref, status: c.status,
+        presented: c.presented, at: c.at,
+        note: c.status === "open" ? "good — open and payable. Settlement runs through the founder's doors."
+          : ("not payable — this check is " + c.status) }); return;
+    }
+    if(req.method === "POST" && path === "/api/checks/settle"){
+      const code = String(((body || {}).code) || "").trim().toUpperCase();
+      const c = db.sovChecks.get(code);
+      if(!c){ send(res, 404, { error: "no check with that code on this server" }); return; }
+      if(c.status !== "open"){ send(res, 200, { code: code, status: c.status, duplicate: true }); return; }
+      c.status = "settled"; c.settledAt = new Date().toISOString();
+      c.settleNote = String((body || {}).note || "").slice(0, 120);
+      mirror("check.settled_remote", code, c.amountCents, { note: c.settleNote });
+      send(res, 200, { code: code, status: "settled" }); return;
+    }
+    if(req.method === "POST" && path === "/api/checks/void"){
+      const code = String(((body || {}).code) || "").trim().toUpperCase();
+      const c = db.sovChecks.get(code);
+      if(!c){ send(res, 404, { error: "no check with that code on this server" }); return; }
+      if(c.status !== "open"){ send(res, 200, { code: code, status: c.status, duplicate: true }); return; }
+      c.status = "voided"; c.voidedAt = new Date().toISOString();
+      mirror("check.voided_remote", code, c.amountCents, {});
+      send(res, 200, { code: code, status: "voided" }); return;
+    }
+    if(req.method === "POST" && path === "/api/checks/unpublish"){
+      const all = body && body.all === true;
+      if(all){ const n = db.sovChecks.size; db.sovChecks.clear(); mirror("check.unpublished_all", n + " removed", 0, {}); send(res, 200, { removed: n }); return; }
+      const code = String((body && body.code) || "").trim().toUpperCase();
+      const had = db.sovChecks.delete(code);
+      mirror("check.unpublished", code, 0, {});
+      send(res, 200, { removed: had ? 1 : 0 }); return;
+    }
+    // ---- public verify page: any browser, anywhere, no app needed.
+    if(req.method === "GET" && path === "/verify"){
+      const code = String(u.searchParams.get("code") || "").trim().toUpperCase();
+      const c = db.sovChecks.get(code);
+      const money = (n) => "$" + (Number(n || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const escH = (s) => String(s ?? "").replace(/[&<>"']/g, x => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
+      const inner = !code ? "<p>No code given. Add ?code=CHK-XXXXXX to this address.</p>"
+        : !c ? "<h2>NOT ON FILE</h2><p>No check <b>" + escH(code) + "</b> was ever published on this server. Do not accept it.</p>"
+        : "<p class=st>GHOST CARD — PRIVATE CHECK</p><h2>" + money(c.amountCents) + " to " + escH(c.payee) + "</h2>"
+        + "<p>No. " + escH(String(c.num)) + " · Code <b>" + escH(code) + "</b> · Ref " + escH(c.ref) + "<br>Memo: " + escH(c.memo || "—") + "<br>Status: <b>" + escH(c.status.toUpperCase()) + "</b> · presented " + (c.presented || 0) + "×</p>"
+        + (c.status === "open"
+          ? "<p class=ok>GOOD — open and payable. Press Present to log your presentment; the founder settles it through their doors.</p><button id=p>Present this check</button><p id=r></p><script>document.getElementById('p').onclick=async()=>{const r=await fetch('/api/checks/present',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:'" + escH(code) + "'})});const j=await r.json();document.getElementById('r').textContent=j.presentable?('Presented ×'+j.presented+'. The founder settles it — keep this code: " + escH(code) + "'):(j.error||j.status);};<\/script>"
+          : "<p>This check is " + escH(c.status) + " — not payable.</p>")
+        + "<p class=priv>PRIVATE instrument — not a bank check. No bank will honor it. Settlement runs through the founder's doors only.</p>";
+      const html = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Verify " + escH(code || "check") + "</title><style>body{font-family:system-ui;background:#0b0e1a;color:#f5edd6;padding:24px;max-width:560px;margin:auto}.st{color:#d4af37;letter-spacing:.1em;font-size:12px}button{background:#d4af37;border:0;border-radius:10px;padding:12px 20px;font-size:16px;font-weight:700}#r{margin-top:12px}.priv{color:#c66;font-size:12px}.ok{color:#7fd67f}</style>" + inner;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Access-Control-Allow-Origin": "*" });
+      res.end(html); return;
+    }
+
     // ---- funding + mirror
     if(req.method === "GET" && path === "/api/funding/instructions"){
       if(!needStripe()){ send(res, 501, { error: "issuer not configured: set STRIPE_SECRET_KEY" }); return; }
@@ -559,7 +654,7 @@ const server = http.createServer(async (req, res) => {
         const g = await authnetApi({ transactionType: "authCaptureTransaction", amount: amt,
           payment: { opaqueData: { dataDescriptor: String(descriptor).slice(0, 120), dataValue: String(value).slice(0, 2000) } },
           order: { invoiceNumber: String(idemKey || ("an_" + Date.now().toString(36))).slice(0, 20) },
-          customerIP: String((req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")).slice(0, 15) });
+          customerIP: String((req.headers && (req.headers["x-forwarded-for"] || "")).split(",")[0] || (req.socket && req.socket.remoteAddress) || "").slice(0, 45) });
         const rec = { transId: g.transId, authCode: g.authCode, status: "confirmed",
           amountCents: Math.round(amountCents), currency: String(currency || "USD").toUpperCase(),
           via: "acceptjs-charge", env: AUTHNET_ENV, at: new Date().toISOString() };
@@ -568,6 +663,38 @@ const server = http.createServer(async (req, res) => {
           db.authnetPayments.unshift(rec);
           if(db.authnetPayments.length > 200) db.authnetPayments.length = 200;
           mirror("authnet.payment_confirmed", g.transId, rec.amountCents, { currency: rec.currency });
+        }
+        send(res, 200, rec); return;
+      }catch(e){ send(res, 402, { error: String((e && e.message) || e).slice(0, 200) }); return; }
+    }
+    // ---- authorizenet eCheck.Net: real ACH debit. Bank numbers travel here
+    // fresh per payment over HTTPS and are NEVER stored — only last4 lands in
+    // the receipt/mirror. Needs AUTHNET_LOGIN_ID + AUTHNET_TRANSACTION_KEY.
+    if(req.method === "POST" && path === "/api/authnet/echeck"){
+      if(!needAuthnet()){ send(res, 501, { error: "authorizenet not configured: set AUTHNET_LOGIN_ID + AUTHNET_TRANSACTION_KEY server-side (sandbox merchant account is free)" }); return; }
+      try{
+        const { routing, account, accountType, nameOnAccount, bankName, amountCents, currency, idemKey } = body || {};
+        if(!(amountCents > 0)){ send(res, 400, { error: "amountCents required" }); return; }
+        const rt = String(routing || "").replace(/\D/g, "");
+        const ac = String(account || "").replace(/\D/g, "");
+        if(!/^\d{9}$/.test(rt)){ send(res, 400, { error: "routing must be 9 digits" }); return; }
+        if(ac.length < 4 || ac.length > 17){ send(res, 400, { error: "account must be 4–17 digits" }); return; }
+        if(idemKey && db.authnetIdem[idemKey]){ send(res, 200, { duplicate: true, ...db.authnetIdem[idemKey] }); return; }
+        const amt = (Math.round(amountCents) / 100).toFixed(2);
+        const g = await authnetApi({ transactionType: "authCaptureTransaction", amount: amt,
+          payment: { bankAccount: { accountType: String(accountType || "checking").slice(0, 20),
+            routingNumber: rt, accountNumber: ac,
+            nameOnAccount: String(nameOnAccount || "Ghost Card").slice(0, 60),
+            echeckType: "WEB", bankName: String(bankName || "").slice(0, 60) } },
+          order: { invoiceNumber: String(idemKey || ("ec_" + Date.now().toString(36))).slice(0, 20) } });
+        const rec = { transId: g.transId, authCode: g.authCode, status: "confirmed",
+          amountCents: Math.round(amountCents), currency: String(currency || "USD").toUpperCase(),
+          via: "echeck", env: AUTHNET_ENV, acctLast4: ac.slice(-4), at: new Date().toISOString() };
+        if(idemKey) db.authnetIdem[idemKey] = rec;
+        if(!db.authnetPayments.some(p => p.transId === g.transId)){
+          db.authnetPayments.unshift(rec);
+          if(db.authnetPayments.length > 200) db.authnetPayments.length = 200;
+          mirror("authnet.echeck_confirmed", g.transId, rec.amountCents, { currency: rec.currency, acctLast4: rec.acctLast4 });
         }
         send(res, 200, rec); return;
       }catch(e){ send(res, 402, { error: String((e && e.message) || e).slice(0, 200) }); return; }
@@ -638,7 +765,7 @@ const server = http.createServer(async (req, res) => {
           client_name: "Ghost Card", products: ["auth", "transactions"],
           country_codes: ["US"], language: "en" });
         send(res, 200, { link_token: lt.link_token, expiration: lt.expiration, env: PLAID_ENV }); return;
-      }catch(e){ send(res, 502, { error: String((e && e.message) || e).slice(0, 200) }); return; }
+      }catch(e){ const m = String((e && e.message) || e); const friendly = /client_id/i.test(m) ? (m + " — fix: your server host → Environment → PLAID_CLIENT_ID must be the 24-hex Client ID from dashboard.plaid.com Team Settings → Keys (no spaces/quotes, matching PLAID_ENV), then redeploy.") : m.slice(0, 200); send(res, 502, { error: friendly }); return; }
     }
     if(req.method === "POST" && path === "/api/plaid/exchange"){
       if(!needPlaid()){ send(res, 501, { error: "plaid not configured: set PLAID_CLIENT_ID + PLAID_SECRET server-side" }); return; }
@@ -695,13 +822,13 @@ const server = http.createServer(async (req, res) => {
         const dollars = (cents / 100).toFixed(2);
         const auth = await plaidApi("/transfer/authorization/create", { access_token: holder.access_token,
           account_id: accountId, type: "credit", network: "ach", amount: dollars, ach_class: "ppd",
-          user: { legal_name: "Founder" }, device: { ip_address: (req.socket && req.socket.remoteAddress) || "127.0.0.1" } });
+          user: { legal_name: "Founder" }, device: { ip_address: clientIp(req) } });
         const authId = auth.authorization && auth.authorization.id;
         if(!authId) throw new Error("transfer authorization refused by Plaid");
         const tr = await plaidApi("/transfer/create", { access_token: holder.access_token,
           account_id: accountId, authorization_id: authId, type: "credit", network: "ach",
           amount: dollars, ach_class: "ppd", user: { legal_name: "Founder" },
-          device: { ip_address: (req.socket && req.socket.remoteAddress) || "127.0.0.1" } });
+          device: { ip_address: clientIp(req) } });
         const t = tr.transfer || {};
         const tid = t.id || authId;
         db.plaidTransfers.set(tid, { id: tid, accountId: accountId, amountCents: cents, status: t.status || "pending", env: PLAID_ENV, createdAt: new Date().toISOString() });
@@ -792,6 +919,34 @@ const server = http.createServer(async (req, res) => {
 
     send(res, 404, { error: "route_not_found" });
   }catch(e){ send(res, 500, { error: String((e && e.message) || e).slice(0, 200) }); }
-});
+}
 const mirrorInbox = [];
-server.listen(PORT, () => console.log("ghost-card backend on :" + PORT + " issuer=" + needStripe()));
+// ---- portable ledger snapshot: Vercel serverless forgets memory between
+// calls, so api/index.js restores + saves this snapshot in Upstash KV (one
+// click: Vercel dashboard → Storage → Create KV, free). Render/Rail/VPS
+// keeps the live in-memory ledger and never touches this.
+const SNAP_MAPS = ["transfers", "cards", "plaidItems", "plaidTransfers", "sovCards", "sovTokens", "sovChecks"];
+const SNAP_OBJS = ["plaidIdem", "authnetIdem", "sovIdem", "payoutIdem", "gpayIdem", "cardDepIdem"];
+const SNAP_ARRS = ["events", "stripePayments", "authnetPayments", "payouts", "sovAuths", "agents", "agentOrders", "agentMessages"];
+export function __storeSnapshot(){
+  const s = { v: 1, chain: db.agentChain || "GENESIS" };
+  for(const k of SNAP_MAPS) s[k] = [...(db[k] instanceof Map ? db[k] : new Map()).entries()];
+  for(const k of SNAP_OBJS) s[k] = (db[k] && typeof db[k] === "object") ? db[k] : {};
+  for(const k of SNAP_ARRS) s[k] = Array.isArray(db[k]) ? db[k].slice(0, 300) : [];
+  s.mirrorInbox = mirrorInbox.slice(0, 200);
+  return s;
+}
+export function __storeRestore(s){
+  if(!s || typeof s !== "object" || !Array.isArray(s.events)) return false;
+  for(const k of SNAP_MAPS) db[k] = new Map(Array.isArray(s[k]) ? s[k] : []);
+  for(const k of SNAP_OBJS){ if(s[k] && typeof s[k] === "object") db[k] = s[k]; }
+  for(const k of SNAP_ARRS){ if(Array.isArray(s[k])) db[k] = s[k]; }
+  mirrorInbox.length = 0;
+  for(const m of (Array.isArray(s.mirrorInbox) ? s.mirrorInbox : []).slice(0, 200)) mirrorInbox.push(m);
+  if(typeof s.chain === "string" && s.chain) db.agentChain = s.chain;
+  return true;
+}
+if(!process.env.VERCEL){
+  const server = http.createServer((req, res) => handleApi(req, res));
+  server.listen(PORT, () => console.log("ghost-card backend on :" + PORT + " issuer=" + needStripe()));
+}
