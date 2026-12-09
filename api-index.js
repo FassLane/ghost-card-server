@@ -8,7 +8,10 @@
 //   AUTHNET_LOGIN_ID + AUTHNET_TRANSACTION_KEY + AUTHNET_ENV (Authorize.net →
 //     Account → API Credentials & Keys — the Transaction Key shows ONCE:
 //     paste it straight into Vercel, never into chat or the app)
-//   LITHIC_API_KEY / MARQETA_API_KEY / ADYEN_API_KEY (only rails you use)
+//   LITHIC_API_KEY + LITHIC_ENV (sandbox key is instant and free at lithic.com;
+//     sandbox cards spend on test rails, production needs KYB + production key)
+//   LITHIC_CARDHOLDER_TOKEN (optional: reuse a dashboard-created cardholder and
+//     skip auto-creation) + FOUNDER_EMAIL / FOUNDER_PHONE (cardholder details)
 // Then Storage → Create Database → KV (free) — Vercel adds KV_REST_API_URL +
 // KV_REST_API_TOKEN itself, and the ledger (filings, Plaid items, receipts,
 // checks) survives between calls. Without KV the gateway rails (Plaid link,

@@ -14,6 +14,10 @@ import crypto from "node:crypto";
 
 const PORT = process.env.PORT || 8080;
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || "";
+const LITHIC_KEY = process.env.LITHIC_API_KEY || "";
+const LITHIC_ENV = (process.env.LITHIC_ENV || "sandbox").toLowerCase();
+const LITHIC_HOST = LITHIC_ENV === "production" ? "https://api.lithic.com" : "https://sandbox.lithic.com";
+const needLithic = () => !!LITHIC_KEY;
 const FOUNDER_TOKEN = process.env.FOUNDER_TOKEN || "";
 const PLAID_ID = (process.env.PLAID_CLIENT_ID || "").trim().replace(/^["']|["']$/g, "");
 const PLAID_SECRET = (process.env.PLAID_SECRET || "").trim().replace(/^["']|["']$/g, "");
@@ -97,6 +101,17 @@ async function stripeApi(path, method, params){
   const r = await fetch("https://api.stripe.com" + path, init);
   const j = await r.json().catch(() => ({}));
   if(!r.ok) throw new Error((j && j.error && j.error.message) || ("stripe HTTP " + r.status));
+  return j;
+}
+// Minimal Lithic Issuing client (JSON, from the public API docs). Auth is the
+// raw API key in the Authorization header. Secrets never leave this server:
+// the app sends only names + limits, and gets back card refs + receipts.
+async function lithicApi(path, method, body){
+  const r = await fetch(LITHIC_HOST + path, { method: method || "GET",
+    headers: { Authorization: LITHIC_KEY, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok){ const m = j && (j.error || j.message); throw new Error(String((typeof m === "string" ? m : (m && m.message)) || ("lithic HTTP " + r.status)).slice(0, 220)); }
   return j;
 }
 
@@ -197,10 +212,38 @@ export async function handleApi(req, res, preBody, preRaw){
       send(res, 200, { ok: true }); return;
     }
 
-    // ---- cards (Stripe Issuing when configured)
+    // ---- cards (sponsor issuer: Lithic live, Stripe legacy)
     if(req.method === "GET" && path === "/api/cards"){ send(res, 200, { cards: [...db.cards.values()] }); return; }
     if(req.method === "POST" && path === "/api/cards"){
-      if(!needStripe()){ send(res, 501, { error: "issuer not configured: set STRIPE_SECRET_KEY" }); return; }
+      if(!needStripe() && !needLithic()){ send(res, 501, { error: "issuer not configured: set LITHIC_API_KEY (+ LITHIC_ENV=sandbox) server-side" }); return; }
+      if(needLithic() && !needStripe()){
+        try{
+          const who = String((body || {}).cardholder || "Founder").slice(0, 60).split(/\s+/).filter(Boolean);
+          const first = (who[0] || "Founder").slice(0, 30), last = (who.slice(1).join(" ") || "Card").slice(0, 30);
+          let holderToken = String(process.env.LITHIC_CARDHOLDER_TOKEN || "");
+          if(!holderToken){
+            const holder = await lithicApi("/v1/cardholders", "POST", {
+              first_name: first, last_name: last,
+              email: process.env.FOUNDER_EMAIL || "founder@example.com",
+              phone_number: process.env.FOUNDER_PHONE || "+15555550100" });
+            holderToken = holder.token || "";
+            if(!holderToken) throw new Error("lithic returned no cardholder token (it may need KYC fields — create the cardholder in your Lithic dashboard and set LITHIC_CARDHOLDER_TOKEN instead)");
+          }
+          const lc = await lithicApi("/v1/cards", "POST", {
+            type: "VIRTUAL", memo: ("Ghost Card " + first).slice(0, 30), cardholder_token: holderToken, state: "OPEN",
+            ...(body && body.spendingLimitCents ? { spend_limit: Math.round(body.spendingLimitCents), spend_limit_duration: "FOREVER" } : {}) });
+          const lState = String(lc.state || "OPEN").toUpperCase();
+          const rec = { id: lc.token, issuerCardId: lc.token, last4: lc.last_four || "",
+            brand: (lc.brand || lc.network || "network"),
+            status: lState === "OPEN" ? "active" : (lState === "CLOSED" ? "canceled" : "inactive"),
+            holder: first + " " + last, simulated: false, via: "lithic",
+            network: "spends on the network through the sponsor BIN, funded issuer-side" };
+          db.cards.set(lc.token, rec);
+          mirror("card.issued", lc.token, 0, { last4: rec.last4, via: "lithic-" + LITHIC_ENV });
+          send(res, 200, rec);
+        }catch(e){ send(res, 502, { error: "issuer refused: " + String((e && e.message) || e).slice(0, 250) }); }
+        return;
+      }
       try{
         const holder = await stripeApi("/v1/issuing/cardholders", "POST", {
           name: (body || {}).cardholder || "Founder",
@@ -224,7 +267,50 @@ export async function handleApi(req, res, preBody, preRaw){
     const cardAct = path.match(/^\/api\/cards\/([^/]+)\/(activate|freeze|suspend|cancel|limits|physical|available-balance|authorizations|transactions|status)$/);
     if(cardAct){
       const id = decodeURIComponent(cardAct[1]), view = cardAct[2];
-      if(!needStripe()){ send(res, 501, { error: "issuer not configured: set STRIPE_SECRET_KEY" }); return; }
+      const stored = db.cards.get(id);
+      const useLithic = (stored && stored.via === "lithic") || (!needStripe() && needLithic());
+      if(useLithic){
+        if(!needLithic()){ send(res, 501, { error: "issuer not configured: set LITHIC_API_KEY server-side" }); return; }
+        try{
+          if(["activate", "freeze", "suspend", "cancel"].includes(view)){
+            const lst = { activate: "OPEN", freeze: "PAUSED", suspend: "PAUSED", cancel: "CLOSED" }[view];
+            const c = await lithicApi("/v1/cards/" + encodeURIComponent(id), "PATCH", { state: lst });
+            const cs = String(c.state || lst).toUpperCase();
+            if(stored) stored.status = cs === "OPEN" ? "active" : (cs === "CLOSED" ? "canceled" : "inactive");
+            mirror("card." + view, id, 0, { via: "lithic" });
+            send(res, 200, { id: id, status: (stored && stored.status) || cs.toLowerCase() });
+          }else if(view === "limits"){
+            const lim = Math.round((body && body.spendingLimitCents) || 0);
+            if(!(lim > 0)){ send(res, 400, { error: "spendingLimitCents required" }); return; }
+            await lithicApi("/v1/cards/" + encodeURIComponent(id), "PATCH", { spend_limit: lim, spend_limit_duration: "FOREVER" });
+            send(res, 200, { id: id, status: (stored && stored.status) || "active" });
+          }else if(view === "physical"){
+            send(res, 501, { error: "physical cards ship from the Lithic dashboard for this program — the virtual card stays live here" }); return;
+          }else if(view === "status"){
+            const c = await lithicApi("/v1/cards/" + encodeURIComponent(id), "GET");
+            const cs = String(c.state || "").toUpperCase();
+            send(res, 200, { id: id, last4: c.last_four || (stored && stored.last4) || "",
+              brand: c.brand || c.network || (stored && stored.brand) || "network",
+              status: cs === "OPEN" ? "active" : (cs === "CLOSED" ? "canceled" : "inactive"),
+              spendLimitCents: c.spend_limit || null, state: cs, asOf: new Date().toISOString() });
+          }else if(view === "available-balance"){
+            const c = await lithicApi("/v1/cards/" + encodeURIComponent(id), "GET").catch(() => ({}));
+            send(res, 200, { issuerAvailableCents: null, availableToSpendCents: c.spend_limit || null,
+              cardState: c.state || (stored && stored.status) || "unknown",
+              note: "Per-card spendable tracks spend_limit; program funding lives in the Lithic dashboard — top it up there.",
+              asOf: new Date().toISOString() });
+          }else{
+            let txs = [];
+            try{ const tx = await lithicApi("/v1/transactions?card_token=" + encodeURIComponent(id) + "&count=50", "GET"); txs = (tx && tx.data) || []; }catch{}
+            const isPend = (t) => /pend/i.test(String(t.status || t.result || ""));
+            const isDone = (t) => /settl|clear/i.test(String(t.status || t.result || ""));
+            if(view === "authorizations") send(res, 200, { authorizations: txs.filter(isPend) });
+            else send(res, 200, { transactions: txs.filter(isDone) });
+          }
+        }catch(e){ send(res, 502, { error: "issuer refused: " + String((e && e.message) || e).slice(0, 250) }); }
+        return;
+      }
+      if(!needStripe()){ send(res, 501, { error: "issuer not configured: set LITHIC_API_KEY (+ LITHIC_ENV=sandbox) server-side" }); return; }
       try{
         if(["activate", "freeze", "suspend", "cancel"].includes(view)){
           const status = { activate: "active", freeze: "inactive", suspend: "inactive", cancel: "canceled" }[view];
@@ -262,22 +348,33 @@ export async function handleApi(req, res, preBody, preRaw){
     // ---- network readiness
     if(req.method === "GET" && path === "/api/network/readiness"){
       const net = [...db.cards.values()].filter(c => !c.simulated);
-      let issuingCents = null;
+      let issuingCents = null, issuerMode = "not-configured";
       if(needStripe()){
         try{
           const bal = await stripeApi("/v1/balance", "GET", null);
           const a = (bal.available || []).find(b => b.currency === "usd");
           issuingCents = (a ? a.amount : 0) * 100;
         }catch{}
+        issuerMode = "stripe-issuing-live";
       }
-      send(res, 200, { issuer: needStripe(), issuerMode: needStripe() ? "stripe-issuing-live" : "not-configured",
+      if(needLithic()){
+        issuerMode = "lithic-" + LITHIC_ENV + "-live";
+        try{
+          const fa = await lithicApi("/v1/financial_accounts", "GET");
+          const list = (fa && fa.data) || [];
+          const usd = list.find(a => !a.currency || String(a.currency).toUpperCase() === "USD") || list[0];
+          const bal = usd && (usd.balance ?? usd.available_balance ?? usd.available);
+          if(bal != null) issuingCents = Math.round(Number(bal));
+        }catch{}
+      }
+      send(res, 200, { issuer: needStripe() || needLithic(), issuerMode: issuerMode,
         networkCards: net.length, brands: [...new Set(net.map(c => c.brand))],
         issuingBalanceCents: issuingCents, funded: !!(issuingCents > 0),
-        steps: { account: "open an Issuing provider account in your name + pass KYB",
-          serverKey: "deploy this template with STRIPE_SECRET_KEY + webhook secret + founder token",
+        steps: { account: "open a Lithic account in your name + pass KYB (sandbox key is instant and free)",
+          serverKey: "deploy this template with LITHIC_API_KEY + LITHIC_ENV + founder token",
           pointApp: "paste the server URL + founder token in the app Setup",
-          issue: "issue a LIVE card — it spends on Visa/Mastercard through the provider BIN",
-          fund: "top up the Issuing balance issuer-side" } });
+          issue: "issue a LIVE card — it spends on the network through the sponsor BIN",
+          fund: "top up program funding in the Lithic dashboard — cards spend from it" } });
       return;
     }
 
@@ -485,7 +582,8 @@ export async function handleApi(req, res, preBody, preRaw){
 
     // ---- funding + mirror
     if(req.method === "GET" && path === "/api/funding/instructions"){
-      if(!needStripe()){ send(res, 501, { error: "issuer not configured: set STRIPE_SECRET_KEY" }); return; }
+      if(needLithic() && !needStripe()){ send(res, 200, { via: "lithic-" + LITHIC_ENV, note: "Top up program funding in your Lithic dashboard (sandbox funds instantly), then re-check readiness above. Cards spend from program funding." }); return; }
+      if(!needStripe()){ send(res, 501, { error: "issuer not configured: set LITHIC_API_KEY (+ LITHIC_ENV=sandbox) server-side" }); return; }
       send(res, 200, { note: "Create a top-up via your Stripe dashboard/API for the Issuing balance, then confirm below." }); return;
     }
     if(req.method === "GET" && path === "/api/mirror/events"){ send(res, 200, { events: db.events.slice(0, 200) }); return; }
