@@ -1,0 +1,113 @@
+# Ghost Card operator backend — Render blueprint.
+# Deploy: push server.js (src/backend-template.js renamed) + package.json +
+# this file to a GitHub repo → Render → New → Web Service → pick the repo.
+# Render reads this file automatically (Infrastructure as Code).
+services:
+  - type: web
+    name: ghost-card-server
+    runtime: node
+    plan: free
+    buildCommand: npm install || true
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+      - key: FOUNDER_TOKEN
+        sync: false
+      - key: PLAID_CLIENT_ID
+        sync: false
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ENV
+        value: sandbox
+      - key: AUTHNET_LOGIN_ID
+        sync: false
+      - key: AUTHNET_TRANSACTION_KEY
+        sync: false
+      - key: AUTHNET_CLIENT_KEY
+        sync: false
+      - key: AUTHNET_ENV
+        value: sandbox
+      - key: LITHIC_API_KEY
+        sync: false
+      - key: LITHIC_ENV
+        value: sandbox
+      - key: MARQETA_API_KEY
+        sync: false
+      - key: ADYEN_API_KEY
+        sync: false
+      - key: ALVIERE_CLIENT_ID
+        sync: false
+      - key: ALVIERE_CLIENT_SECRET
+        sync: false
+      - key: ALVIERE_ENV
+        value: sandbox
+      - key: PAYPAL_CLIENT_ID
+        sync: false
+      - key: PAYPAL_SECRET
+        sync: false
+      - key: PAYPAL_ENV
+        value: sandbox
+      - key: STABLE_SYMBOL
+        value: GUSD
+      - key: STABLE_CHAIN
+        sync: false
+      - key: STABLE_CONTRACT
+        sync: false
+      - key: STABLE_RPC_URL
+        sync: false
+      - key: STABLE_DECIMALS
+        value: "18"
+      - key: MIRROR_KEY
+        sync: false
+      - key: PEER_KEY
+        sync: false
+      - key: PEER_URL
+        sync: false
+      - key: INCREASE_API_KEY
+        sync: false
+      - key: INCREASE_ENV
+        value: sandbox
+      - key: VISA_ENV
+        value: production
+      - key: VISA_USER_ID
+        sync: false
+      - key: VISA_PASSWORD
+        sync: false
+      - key: VISA_API_KEY
+        sync: false
+      - key: VISA_SHARED_SECRET
+        sync: false
+      - key: VISA_CLIENT_CERT
+        sync: false
+      - key: VISA_CLIENT_KEY
+        sync: false
+      - key: VISA_SENDER_PAN
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: MASTERCARD_GATEWAY_MERCHANT_ID
+        sync: false
+      - key: MASTERCARD_GATEWAY_API_PASSWORD
+        sync: false
+      - key: MASTERCARD_GATEWAY_ENV
+        value: production
+      - key: MASTERCARD_GATEWAY_HOST
+        sync: false
+      - key: MASTERCARD_SEND_CONSUMER_KEY
+        sync: false
+      - key: MASTERCARD_SEND_PRIVATE_KEY
+        sync: false
+      - key: MASTERCARD_SEND_PROGRAM_ID
+        sync: false
+      - key: WORLD_KEY
+        sync: false
+      - key: FOUNDER_EMAIL
+        sync: false
+      - key: FOUNDER_PASSWORD
+        sync: false
